@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -57,12 +58,45 @@ PATCH_KEYS = {
     "QWEN4_PATCH_DFLASH2_SPLIT_TAPS": "alesha #21: DFlash2 taps on layer split",
 }
 
+# The toolchain. The owner's box has it vendored under F:/super/tools (the
+# layout the paths below were written for); a stock Windows workstation has the
+# same tools under Program Files, so every path falls back to the usual install
+# when the vendored one is absent. Nothing is downloaded: a missing toolkit is a
+# named error, not a silent scalar build.
 TOOLS = Path(os.environ.get("QWEN4_TOOLS", "F:/super/tools"))
-MSVC = TOOLS / "msvc" / "VC" / "Tools" / "MSVC" / "14.44.35207"
-SDK = TOOLS / "sdk" / "c"
-SDKVER = "10.0.22621.0"
-CUDA = TOOLS / "cuda"
-NINJA = TOOLS / "ninja" / "ninja.exe"
+_PF = Path(os.environ.get("ProgramFiles", r"C:/Program Files"))
+_PF86 = Path(os.environ.get("ProgramFiles(x86)", r"C:/Program Files (x86)"))
+_MSVC_VER = os.environ.get("QWEN4_MSVC_VER", "14.44.35207")
+_SDK_VER = os.environ.get("QWEN4_SDK_VER", "10.0.22621.0")
+_CUDA_VER = os.environ.get("QWEN4_CUDA_VER", "13.5")
+
+
+def _first_existing(*paths: Path) -> Path:
+    """The first path that exists, else the first one (so an error names the vendored location)."""
+    for p in paths:
+        if p.exists():
+            return p
+    return paths[0]
+
+
+MSVC = _first_existing(
+    TOOLS / "msvc" / "VC" / "Tools" / "MSVC" / _MSVC_VER,
+    _PF86 / "Microsoft Visual Studio" / "2022" / "BuildTools" / "VC" / "Tools" / "MSVC" / _MSVC_VER,
+    _PF / "Microsoft Visual Studio" / "2022" / "Community" / "VC" / "Tools" / "MSVC" / _MSVC_VER,
+)
+SDK = _first_existing(TOOLS / "sdk" / "c", _PF86 / "Windows Kits" / "10")
+SDKVER = _SDK_VER
+CUDA = _first_existing(
+    TOOLS / "cuda",
+    _PF / "NVIDIA GPU Computing Toolkit" / "CUDA" / ("v" + _CUDA_VER),
+)
+NINJA = _first_existing(
+    TOOLS / "ninja" / "ninja.exe",
+    Path(os.environ.get("ProgramFiles", r"C:/Program Files")) / "CMake" / "bin" / "ninja.exe",
+    Path("C:/tools/ninja/ninja.exe"),
+)
+# cmake: the vendored tree may carry its own, else the one on PATH.
+CMAKE = _first_existing(TOOLS / "cmake" / "bin" / "cmake.exe", _PF / "CMake" / "bin" / "cmake.exe")
 
 
 def _truthy(value: str) -> bool:
@@ -100,6 +134,24 @@ def _env_for_msvc() -> dict[str, str]:
     return env
 
 
+def _arch_list(features: dict[str, str]) -> str:
+    """QWEN4_BUILD_CUDA_ARCHS (numbers, ',' or space separated) -> the CMake list.
+
+    features.ini treats ';' as a comment start, so the value is numbers only and
+    the entries are joined here: "86" -> 86-real; "86 89" -> 86-real;89-real.
+    QWEN4_BUILD_PTX = 1 adds the last arch's compute_<n> PTX, which is what lets a
+    card newer than the machine code JIT instead of dying with
+    "no kernel image is available for execution on the device".
+    """
+    archs = [a for a in re.split(r"[,\s]+", features.get("QWEN4_BUILD_CUDA_ARCHS", "89").strip()) if a]
+    if not archs:
+        archs = ["89"]
+    out = [f"{a}-real" for a in archs]
+    if _truthy(features.get("QWEN4_BUILD_PTX", "0")):
+        out.append(f"{archs[-1]}-virtual")
+    return ";".join(out)
+
+
 def _cmake_args(features: dict[str, str], build_dir: Path) -> list[str]:
     args = [
         "-S", str(FORK / "engine"),
@@ -108,7 +160,7 @@ def _cmake_args(features: dict[str, str], build_dir: Path) -> list[str]:
         f"-DCMAKE_MAKE_PROGRAM={NINJA}",
         "-DCMAKE_BUILD_TYPE=Release",
         "-DSTRATA_ENABLE_CUDA=ON",
-        "-DCMAKE_CUDA_ARCHITECTURES=89",
+        f"-DCMAKE_CUDA_ARCHITECTURES={_arch_list(features)}",
         "-DSTRATA_GEOMETRY=q4_lite",
         f"-DSTRATA_WINDOW_MAX_T={_int(features, 'QWEN4_BUILD_WINDOW_MAX_T', 16)}",
         # QWEN4_BUILD_STACK_MB: the DFlash2 verify capture overflows the 1 MiB
@@ -140,15 +192,53 @@ def _git_head() -> str:
 # it loads. The commit it was built from lives in bin/strata.BUILD.json, so a
 # launch config, a batch file or a release script never has to guess a name.
 BIN = FORK / "bin"
+
+
+def _cuda_major() -> str:
+    """The cuBLAS/cudart DLL major: CUDA 12.9 -> 13.5 ships cublas64_13.dll, not _12.
+
+    Read from the toolkit directory (v13.5) so the staging follows whichever CUDA
+    the build found; a flat vendored ../cuda has no version in its path, so nvcc
+    names it instead.
+    """
+    m = re.search(r"[\\/](?:v)?(\d+)\.\d", str(CUDA))
+    if m:
+        return m.group(1)
+    try:
+        out = subprocess.run([str(CUDA / "bin" / "nvcc.exe"), "--version"], capture_output=True, text=True).stdout
+        m = re.search(r"release (\d+)\.", out)
+        if m:
+            return m.group(1)
+    except Exception:
+        pass
+    return "12"
+
+
+_CUDA_MAJOR = _cuda_major()
+
+
+def _cuda_dll_dir() -> Path:
+    """Where the toolkit keeps cublas64_N.dll: bin/ (CUDA 12) or bin/x64/ (CUDA 13)."""
+    for d in (CUDA / "bin", CUDA / "bin" / "x64"):
+        if (d / f"cublas64_{_CUDA_MAJOR}.dll").is_file():
+            return d
+    return CUDA / "bin"
+
+
+_CUDA_DLLS = _cuda_dll_dir()
 RUNTIME_DLLS = {
-    "cublas64_12.dll": CUDA / "bin",
-    "cublasLt64_12.dll": CUDA / "bin",
-    "cudart64_12.dll": CUDA / "bin",
+    f"cublas64_{_CUDA_MAJOR}.dll": _CUDA_DLLS,
+    f"cublasLt64_{_CUDA_MAJOR}.dll": _CUDA_DLLS,
+    f"cudart64_{_CUDA_MAJOR}.dll": _CUDA_DLLS,
     "msvcp140.dll": Path(r"C:/Windows/System32"),
     "msvcp140_atomic_wait.dll": Path(r"C:/Windows/System32"),
     "vcruntime140.dll": Path(r"C:/Windows/System32"),
     "vcruntime140_1.dll": Path(r"C:/Windows/System32"),
 }
+# nvJitLink's file name carries its own version (nvJitLink_130_0.dll for CUDA 13.0),
+# so it is globbed rather than named; absent on a toolkit that links it statically.
+_NVJITLINK = sorted(_CUDA_DLLS.glob("nvJitLink*.dll")) if _CUDA_DLLS.is_dir() else []
+RUNTIME_DLLS.update({p.name: _CUDA_DLLS for p in _NVJITLINK})
 
 
 def _stage_runtime() -> list[str]:
@@ -182,9 +272,13 @@ def stage(exe: Path) -> Path:
 def main(argv=None) -> int:
     global FORK
     ap = argparse.ArgumentParser()
-    ap.add_argument("--build-dir", default="E:/qwen4/build/qwen4-local")
+    ap.add_argument("--build-dir", default=os.environ.get("QWEN4_BUILD_DIR", "E:/qwen4/build/qwen4-local"))
     ap.add_argument("--configure-only", action="store_true")
     ap.add_argument("--section", default="common")
+    ap.add_argument("--arch", default=None,
+                    help="CUDA architectures to build for, numbers: '86' or '86 89' (overrides QWEN4_BUILD_CUDA_ARCHS)")
+    ap.add_argument("--ptx", action="store_true",
+                    help="also emit the last arch's PTX, so a newer card JITs (overrides QWEN4_BUILD_PTX)")
     ap.add_argument("--fork", default=str(FORK),
                     help="engine checkout to build (default: QWEN4_FORK or the repo root)")
     ns = ap.parse_args(argv)
@@ -195,6 +289,10 @@ def main(argv=None) -> int:
         return 2
 
     features, _ = load(OVERLAY / "features.ini", ns.section)
+    if ns.arch:
+        features["QWEN4_BUILD_CUDA_ARCHS"] = ns.arch
+    if ns.ptx:
+        features["QWEN4_BUILD_PTX"] = "1"
     build_dir = Path(ns.build_dir)
     build_dir.mkdir(parents=True, exist_ok=True)
     env = _env_for_msvc()
@@ -211,14 +309,15 @@ def main(argv=None) -> int:
 
     args = _cmake_args(features, build_dir)
     print("cmake", " ".join(args))
-    rc = subprocess.call(["cmake", *args], env=env)
+    cmake = str(CMAKE) if CMAKE.is_file() else "cmake"
+    rc = subprocess.call([cmake, *args], env=env)
     if rc != 0:
         return rc
     if ns.configure_only:
         return 0
 
     rc = subprocess.call(
-        ["cmake", "--build", str(build_dir), "--target", "strata", "-j", "8"],
+        [str(CMAKE) if CMAKE.is_file() else "cmake", "--build", str(build_dir), "--target", "strata", "-j", "8"],
         env=env,
     )
     if rc != 0:

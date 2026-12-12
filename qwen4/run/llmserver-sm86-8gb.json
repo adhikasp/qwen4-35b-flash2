@@ -1,0 +1,63 @@
+{
+  "exe": "bin/strata.exe",
+  "cwd": ".",
+  "port": 18080,
+  "model_name": "qwen4-35b-a3b-gsq-iq3xxs-alesha",
+  "display_name": "Qwen4 IQ3_XXS sm_86 8 GB: 8K ctx / fp16 KV / expert cache 4000 / suffix 2",
+  "drafting": "off",
+  "vram_elastic": false,
+  "tokenizer": "MODELS/packs/qwen4-gsq-iq3xxs/tokenizer",
+  "log": "E:/qwen4/src/logs/strata-alesha-v2.log",
+  "reasoning_effort": "low",
+  "reasoning_budget_tokens": 4096,
+  "sampling": {
+    "temperature": 1.0,
+    "top_p": 0.95,
+    "top_k": 20,
+    "min_p": 0.01,
+    "presence_penalty": 0.0
+  },
+  "lib_dirs": [
+    "bin"
+  ],
+  "env": {
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "CUDA_VISIBLE_DEVICES": "0",
+    "STRATA_RESIDENT_HEADROOM_GIB": "1"
+  },
+  "user_args": [],
+  "args": [
+    "--pack",
+    "MODELS/packs/qwen4-gsq-iq3xxs",
+    "--native",
+    "MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf",
+    "--ple-gguf",
+    "MODELS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00002-of-00002.gguf",
+    "--ple-io",
+    "direct",
+    "--kv",
+    "fp16",
+    "--kv-resident",
+    "0",
+    "--max-context",
+    "8192",
+    "--vram-reserve-mib",
+    "812",
+    "--expert-profile",
+    "MODELS/dflash2/expert-profile-40x256.bin",
+    "--expert-cache",
+    "4000",
+    "--expert-cache-per-layer",
+    "--mmap-experts",
+    "--ram-experts-gb",
+    "10",
+    "--prefill",
+    "auto:2048",
+    "--conversation-cache-mib",
+    "0",
+    "--conversation-cache-min-free-mib",
+    "0",
+    "--spec",
+    "2"
+  ]
+}

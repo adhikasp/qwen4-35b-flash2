@@ -19,7 +19,50 @@
 
 `#19` (IQ4XS fused down) waits until we switch to UD-IQ4_XS.
 `#21` (split taps) is not used: one GPU.
-`sm86` gating is not used: sm_89.
+
+### Architectures, not one card
+
+The 0.1.75.9 Windows package the model card points at is sm_89 only, with no
+PTX (`engine/BUILD.json`: `"archs": [89], "ptx": false`). On any other card
+the engine starts, loads the pack, and then dies with
+
+    kv_stream: reset: no kernel image is available for execution on the device
+
+the moment a CUDA kernel is launched. The geometry is *not* the problem: the
+engine is compiled for `q4_lite` (hidden 2048, 40 layers, expert ff 512) and
+that is the shape of the published IQ3_XXS pack. Only the machine code was
+missing.
+
+Two switches, both with readers in `tools/build_qwen4.py`, and a flag each:
+
+| switch | default | effect (`--arch`, `--ptx` override for one build) |
+| --- | --- | --- |
+| `QWEN4_BUILD_CUDA_ARCHS` | `89` | numbers, comma or space separated; each becomes `<n>-real` |
+| `QWEN4_BUILD_PTX` | `0` | `1` adds `compute_<last>`, so a newer card JITs |
+
+```bat
+:: Ampere desktop (RTX 3060 Ti / 3070 / 3080 / 3090), sm_86 machine code + PTX
+python qwen4\tools\build_qwen4.py --arch 86 --ptx --build-dir F:\build-sm86
+
+:: one binary for Ada and Ampere
+python qwen4\tools\build_qwen4.py --arch "86 89" --ptx
+```
+
+`bin/strata.exe` is overwritten either way; keep the Ada build if that is the
+host card, or pass `--build-dir` and copy the exe out. Verify before trusting it:
+
+```bat
+cuobjdump --list-elf bin\strata.exe | findstr /c:"sm_86" /c:"sm_89"
+bin\strata.exe --geometry        :: must print q4_lite
+bin\strata.exe --version         :: must print the CUDA toolkit it was built with
+```
+
+The toolchain paths now fall back from the vendored `QWEN4_TOOLS` tree to the
+usual `C:\Program Files` installs (`ProgramFiles(x86)\Microsoft Visual
+Studio\2022\BuildTools`, `Windows Kits\10`, `NVIDIA GPU Computing Toolkit\CUDA\v<n>`,
+`CMake\bin`), and the CUDA runtime DLLs are staged from `bin\` (CUDA 12) or
+`bin\x64\` (CUDA 13) with the major version read from the toolkit. A machine
+without the vendored tree needs nothing but nvcc, CMake, Ninja and MSVC.
 
 The patch switches stay in `features.ini` at `0` so `check_features.py` keeps
 tracking them; flip one to `1` only when a patch is actually applied.

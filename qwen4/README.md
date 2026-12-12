@@ -31,6 +31,18 @@ python qwen4\tools\check_features.py --verbose
 python qwen4\tools\build_qwen4.py
 ```
 
+The CUDA architecture defaults to the sm_89 the fork was written for
+(`QWEN4_BUILD_CUDA_ARCHS` in `features.ini`). Any other card needs it named:
+
+```bat
+python qwen4\tools\build_qwen4.py --arch 86 --ptx              :: RTX 3060 Ti / 3070 / 3080 / 3090
+python qwen4\tools\build_qwen4.py --arch "86 89" --ptx         :: one binary, Ampere + Ada
+```
+
+Without a flag for the host card the engine loads the pack and then dies with
+`no kernel image is available for execution on the device`; `--ptx` is what
+lets a newer card JIT. See `VENDOR.md` for the full recipe and the check.
+
 Results go to one place, always the same names:
 
 ```
