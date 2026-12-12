@@ -110,27 +110,67 @@ def _int(features: dict[str, str], key: str, default: int) -> int:
         return default
 
 
+def _sdk_version() -> str:
+    """The SDK version directory to use, when the SDK is laid out by version.
+
+    A stock install puts the headers under Include/<ver>/ and the import
+    libraries under Lib/<ver>/; the vendored F:/super/tools/sdk/c tree flattens
+    both and has no version directory at all. QWEN4_SDK_VER pins the version;
+    when it is absent, the newest version directory that is actually there
+    wins, so a machine with only 10.0.26100.0 still builds.
+    """
+    if (SDK / "Include" / SDKVER).is_dir():
+        return SDKVER
+    for parent in (SDK / "Include", SDK / "Lib"):
+        if not parent.is_dir():
+            continue
+        versions = sorted((p.name for p in parent.iterdir() if p.is_dir()), reverse=True)
+        if versions:
+            return versions[0]
+    return SDKVER
+
+
+def _sdk_dirs() -> tuple[Path, list[Path], list[Path]]:
+    """(bin root, include dirs, lib dirs) for either SDK layout.
+
+    Versioned (real Windows Kits):
+        bin/<ver>/x64, Include/<ver>/{um,shared,ucrt,winrt}, Lib/<ver>/{um,ucrt}/x64
+    Flat (vendored tools/sdk/c):
+        bin/x64, Include/{um,shared,ucrt,winrt}, {um,ucrt}/x64
+    Getting this wrong is not a warning: link.exe dies with
+    "LNK1104: cannot open file 'kernel32.lib'" while cmake configures.
+    """
+    ver = _sdk_version()
+    include_root = SDK / "Include" / ver if (SDK / "Include" / ver).is_dir() else SDK / "Include"
+    include_dirs = [include_root / name for name in ("um", "shared", "ucrt", "winrt")]
+    uses_lib_subdir = (SDK / "Lib" / ver).is_dir()
+    rooted_in_lib = uses_lib_subdir or (SDK / "Lib").is_dir()
+    bases = [SDK / "Lib" / ver] if uses_lib_subdir else ([SDK / "Lib"] if rooted_in_lib else [SDK])
+    lib_dirs: list[Path] = []
+    for base in bases:
+        for name in ("ucrt", "um"):
+            d = base / name / "x64"
+            lib_dirs.extend([d, d / "uwp"])
+        if any(p.is_dir() for p in lib_dirs):
+            break
+    bin_dir = SDK / "bin" / ver / "x64"
+    if not bin_dir.is_dir():
+        bin_dir = SDK / "bin" / "x64"
+    return bin_dir, [d for d in include_dirs if d.is_dir()], [d for d in lib_dirs if d.is_dir()]
+
+
 def _env_for_msvc() -> dict[str, str]:
     env = os.environ.copy()
+    sdk_bin, sdk_include, sdk_lib = _sdk_dirs()
     path = [
         str(MSVC / "bin" / "Hostx64" / "x64"),
-        str(SDK / "bin" / SDKVER / "x64"),
+        str(sdk_bin),
         str(CUDA / "bin"),
         str(NINJA.parent),
     ]
     env["PATH"] = ";".join(path + [env.get("PATH", "")])
-    env["INCLUDE"] = ";".join([
-        str(MSVC / "include"),
-        str(SDK / "Include" / SDKVER / "um"),
-        str(SDK / "Include" / SDKVER / "shared"),
-        str(SDK / "Include" / SDKVER / "ucrt"),
-        str(SDK / "Include" / SDKVER / "winrt"),
-    ])
-    env["LIB"] = ";".join([
-        str(MSVC / "lib" / "x64"),
-        str(SDK / "ucrt" / "x64"),
-        str(SDK / "um" / "x64"),
-    ])
+    env["INCLUDE"] = ";".join([str(MSVC / "include"), *(str(d) for d in sdk_include)])
+    env["LIB"] = ";".join([str(MSVC / "lib" / "x64"), *(str(d) for d in sdk_lib)])
     return env
 
 
@@ -308,8 +348,10 @@ def main(argv=None) -> int:
         print(f"  {key:<30} {features.get(key, '0')}  ({note})")
 
     args = _cmake_args(features, build_dir)
-    print("cmake", " ".join(args))
     cmake = str(CMAKE) if CMAKE.is_file() else "cmake"
+    # list2cmdline: the paths contain spaces, so a plain " ".join() prints a
+    # command line that looks broken even when the actual call is fine.
+    print("cmake", subprocess.list2cmdline([cmake, *args]))
     rc = subprocess.call([cmake, *args], env=env)
     if rc != 0:
         return rc
